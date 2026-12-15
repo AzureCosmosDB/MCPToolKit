@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Moq;
 using AzureCosmosDB.MCP.Toolkit.Services;
 using Microsoft.Azure.Cosmos;
+using ModelContextProtocol.Server;
 
 namespace AzureCosmosDB.MCP.Toolkit.Tests;
 
@@ -75,6 +76,57 @@ public class CosmosDbToolsTests
         scores.Should().HaveCount((count + 29) / 30);
         scores.Cast<System.Text.RegularExpressions.Match>()
             .Should().OnlyContain(score => score.Groups[1].Value.Split(", ", StringSplitOptions.None).Length <= 30);
+    }
+
+    [Fact]
+    public void Bm25QueryHelper_Should_Build_One_Keyword_Score_Per_Group_Of_At_Most_Thirty_Terms()
+    {
+        var text = string.Join(" ", Enumerable.Range(0, 31).Select(index => $"term{index}"));
+        var terms = Bm25QueryHelper.PrepareTerms(text);
+
+        var scores = Bm25QueryHelper.BuildKeywordScores("text", terms);
+
+        scores.Select(score => score.TermCount).Should().Equal(30, 1);
+        scores[0].Expression.Should().StartWith("FullTextScore(c.text, @bm25Term0, ")
+            .And.EndWith(", @bm25Term29)");
+        scores[1].Expression.Should().Be("FullTextScore(c.text, @bm25Term30)");
+    }
+
+    [Fact]
+    public void Bm25QueryHelper_Should_Build_Keyword_Ranking_Without_Rrf_For_One_Group()
+    {
+        var terms = Bm25QueryHelper.PrepareTerms("capital city");
+
+        Bm25QueryHelper.BuildKeywordRanking("text", terms)
+            .Should().Be("FullTextScore(c.text, @bm25Term0, @bm25Term1)");
+        Bm25QueryHelper.BuildKeywordFilter("text", terms)
+            .Should().Be("FullTextContainsAny(c.text, @bm25Term0, @bm25Term1)");
+    }
+
+    [Fact]
+    public void Bm25QueryHelper_Should_Weight_Keyword_Groups_By_Word_Count_Without_Vector()
+    {
+        var text = string.Join(" ", Enumerable.Range(0, 31).Select(index => $"term{index}"));
+        var terms = Bm25QueryHelper.PrepareTerms(text);
+
+        var ranking = Bm25QueryHelper.BuildKeywordRanking("text", terms);
+        var filter = Bm25QueryHelper.BuildKeywordFilter("text", terms);
+
+        ranking.Should().StartWith("RRF(FullTextScore(c.text, @bm25Term0, ")
+            .And.EndWith("FullTextScore(c.text, @bm25Term30), [30, 1])")
+            .And.NotContain("VectorDistance");
+        filter.Should().StartWith("FullTextContainsAny(c.text, @bm25Term0, ")
+            .And.EndWith(", @bm25Term30)");
+        System.Text.RegularExpressions.Regex.Matches(filter, "@bm25Term").Should().HaveCount(31);
+    }
+
+    [Fact]
+    public void Bm25QueryHelper_Should_Keep_Whole_Phrase_As_One_Keyword_Argument()
+    {
+        var terms = Bm25QueryHelper.PrepareTerms("capital city", "whole");
+
+        Bm25QueryHelper.BuildKeywordRanking("text", terms).Should().Be("FullTextScore(c.text, @bm25Term0)");
+        Bm25QueryHelper.BuildKeywordFilter("text", terms).Should().Be("FullTextContainsAny(c.text, @bm25Term0)");
     }
 
     [Fact]
@@ -155,6 +207,21 @@ public class CosmosDbToolsTests
         policy.DefaultValue.Should().Be(Bm25QueryHelper.DefaultPolicy);
         tools.GetMethod("VectorSearch")!.GetParameters()
             .Should().NotContain(parameter => parameter.Name == "bm25QueryPolicy");
+    }
+
+    [Fact]
+    public void Bm25Search_Should_Be_ReadOnly_Keyword_Tool_Without_Vector_Arguments()
+    {
+        var method = typeof(global::CosmosDbTools).GetMethod("Bm25Search")!;
+        var toolAttribute = method.GetCustomAttributes(typeof(McpServerToolAttribute), inherit: false)
+            .Cast<McpServerToolAttribute>().Single();
+        var policy = method.GetParameters().Single(parameter => parameter.Name == "bm25QueryPolicy");
+
+        toolAttribute.Name.Should().Be("bm25_search");
+        toolAttribute.ReadOnly.Should().BeTrue();
+        method.GetParameters().Select(parameter => parameter.Name).Should().Equal(
+            "databaseId", "containerId", "searchText", "textProperty", "selectProperties", "topN", "bm25QueryPolicy");
+        policy.DefaultValue.Should().Be(Bm25QueryHelper.DefaultPolicy);
     }
 
     [Fact]
@@ -375,6 +442,76 @@ public class CosmosDbToolsTests
         // Assert
         act.Should().Throw<ToolInputValidationException>()
             .WithMessage("*Missing required argument 'textProperty'*");
+    }
+
+    [Theory]
+    [InlineData("", "text", "id", 10, "split", "required")]
+    [InlineData("search text", "invalid-text!", "id", 10, "split", "Invalid textProperty name")]
+    [InlineData("search text", "text", "*", 10, "split", "wildcard")]
+    [InlineData("search text", "text", "id", 51, "split", "between 1 and 50")]
+    [InlineData("search text", "text", "id", 10, "unknown", "BM25 query policy")]
+    public async Task Bm25Search_Should_Reject_Invalid_Input_Before_Querying_Cosmos(
+        string searchText, string textProperty, string selectProperties, int topN, string policy, string expectedError)
+    {
+        var client = new Mock<CosmosClient>();
+        var service = new CosmosDbToolsService(client.Object, _loggerMock.Object, _configurationMock.Object);
+
+        var result = await service.Bm25Search("db", "container", searchText, textProperty, selectProperties, topN, policy);
+
+        JsonSerializer.Serialize(result).Should().Contain(expectedError);
+        client.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public void McpToolRequestValidator_Should_Accept_Bm25Search_Without_VectorProperty()
+    {
+        var validator = new McpToolRequestValidator();
+        using var document = JsonDocument.Parse(
+            """
+            {
+                "name": "bm25_search",
+                "arguments": {
+                    "databaseId": "db",
+                    "containerId": "container",
+                    "searchText": "machine learning",
+                    "textProperty": "text",
+                    "selectProperties": "id",
+                    "bm25QueryPolicy": "whole",
+                    "topN": 5
+                }
+            }
+            """);
+
+        var result = validator.ValidateToolCall(document.RootElement);
+
+        result.ToolName.Should().Be("bm25_search");
+        result.Arguments["bm25QueryPolicy"].Should().Be("whole");
+        result.Arguments["topN"].Should().Be(5);
+    }
+
+    [Fact]
+    public void McpToolRequestValidator_Should_Reject_Bm25Search_VectorProperty()
+    {
+        var validator = new McpToolRequestValidator();
+        using var document = JsonDocument.Parse(
+            """
+            {
+                "name": "bm25_search",
+                "arguments": {
+                    "databaseId": "db",
+                    "containerId": "container",
+                    "searchText": "machine learning",
+                    "textProperty": "text",
+                    "vectorProperty": "vector",
+                    "selectProperties": "id"
+                }
+            }
+            """);
+
+        Action act = () => validator.ValidateToolCall(document.RootElement);
+
+        act.Should().Throw<ToolInputValidationException>()
+            .WithMessage("*Unknown property 'vectorProperty' in arguments for 'bm25_search'.*");
     }
 
         [Fact]
